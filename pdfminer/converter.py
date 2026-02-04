@@ -926,31 +926,80 @@ class HOCRConverter(PDFConverter[AnyIO]):
             "<!--script src='https://unpkg.com/hocrjs'></script--></body></html>\n",
         )
 
-    def write_text(self, text: str) -> None:
+    def _clean_text(self, text: str) -> str:
         if self.stripcontrol:
             text = self.CONTROL.sub("", text)
-        self.write(text)
+        else:
+            text = text.replace("\x00", "")
+        return enc(text)
+
+    def write_text(self, text: str) -> None:
+        self.write(self._clean_text(text))
 
     def write_word(self) -> None:
-        if len(self.working_text) > 0:
+        if len(self._clean_text(self.working_text.strip())) > 0:
             bold_and_italic_styles = ""
             if "Italic" in self.working_font:
                 bold_and_italic_styles = "font-style: italic; "
             if "Bold" in self.working_font:
                 bold_and_italic_styles += "font-weight: bold; "
             self.write(
-                f'<span style=\'font:"{self.working_font}"; '
-                f"font-size:{self.working_size}; "
-                f"{bold_and_italic_styles}' "
-                f"class='ocrx_word' "
-                f"title='{self.bbox_repr(self.working_bbox)}; "
-                f"x_font {self.working_font}; "
-                f"x_fsize {self.working_size}'>"
-                f"{self.working_text.strip()}</span>"
+                "<span style='font:\"%s\"; font-size:%.2f; %s' "
+                "class='ocrx_word' title='%s; x_font %s; "
+                "x_fsize %.2f'>%s</span>"
+                % (
+                    (
+                        self.working_font,
+                        self.working_size,
+                        bold_and_italic_styles,
+                        self.bbox_repr(self.working_bbox),
+                        self.working_font,
+                        self.working_size,
+                        self._clean_text(self.working_text.strip()),
+                    )
+                )
             )
         self.within_chars = False
 
     def receive_layout(self, ltpage: LTPage) -> None:
+        # Flatten LTFigure text children and merge with page children for proper sorting
+        def extract_chars_and_nontext(obj: LTItem) -> tuple[list[LTChar], list[LTItem]]:
+            """Recursively extract LTChar objects and non-text items from LTFigures."""
+            chars = []
+            nontext = []
+            if isinstance(obj, LTFigure):
+                for child in obj:
+                    c, nt = extract_chars_and_nontext(child)
+                    chars.extend(c)
+                    nontext.extend(nt)
+            elif isinstance(obj, LTChar):
+                chars.append(obj)
+            elif isinstance(obj, (LTTextBox, LTTextLine)):
+                # Recursively extract chars from text containers
+                for child in obj:
+                    c, nt = extract_chars_and_nontext(child)
+                    chars.extend(c)
+                    nontext.extend(nt)
+            else:
+                # Non-text objects (LTImage, LTCurve, LTAnno, etc.)
+                nontext.append(obj)
+            return chars, nontext
+        
+        all_chars = []
+        all_nontext = []
+        for child in ltpage:
+            # Process ALL children uniformly (LTFigure, LTTextBox, LTChar, etc.)
+            chars, nontext = extract_chars_and_nontext(child)
+            all_chars.extend(chars)
+            all_nontext.extend(nontext)
+        
+        # Clear page and add all raw chars plus non-text objects
+        ltpage._objs.clear()
+        ltpage.extend(all_chars + all_nontext)
+        
+        # Re-run analyze to group chars and sort all objects together
+        ltpage.analyze(self.laparams or LAParams())
+        
         def render(item: LTItem) -> None:
             if self.within_chars and isinstance(item, LTAnno):
                 self.write_word()
@@ -966,12 +1015,14 @@ class HOCRConverter(PDFConverter[AnyIO]):
                     render(child)
                 self.write("</div>\n")
             elif isinstance(item, LTTextLine):
-                self.write(
-                    f"<span class='ocr_line' title='{self.bbox_repr(item.bbox)}'>",
-                )
-                for child_line in item:
-                    render(child_line)
-                self.write("</span>\n")
+                # Skip lines with no meaningful text after cleaning
+                if self._clean_text(item.get_text().strip()):
+                    self.write(
+                        f"<span class='ocr_line' title='{self.bbox_repr(item.bbox)}'>",
+                    )
+                    for child_line in item:
+                        render(child_line)
+                    self.write("</span>\n")
             elif isinstance(item, LTTextBox):
                 self.write(
                     f"<div "
@@ -989,7 +1040,7 @@ class HOCRConverter(PDFConverter[AnyIO]):
                     self.working_bbox = item.bbox
                     self.working_font = item.fontname
                     self.working_size = item.size
-                elif len(item.get_text().strip()) == 0:
+                elif len(self._clean_text(item.get_text().strip())) == 0:
                     self.write_word()
                     self.write(item.get_text())
                 else:
@@ -999,6 +1050,8 @@ class HOCRConverter(PDFConverter[AnyIO]):
                         or self.working_size != item.size
                     ):
                         self.write_word()
+                        self.within_chars = True
+                        self.working_text = ""
                         self.working_bbox = item.bbox
                         self.working_font = item.fontname
                         self.working_size = item.size
